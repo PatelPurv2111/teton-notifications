@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -150,9 +152,29 @@ async def get_event_trace(event_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/callbacks/delivery", status_code=status.HTTP_202_ACCEPTED)
-async def delivery_callback(payload: dict):
-    """Receive per-device delivery confirmation callbacks from the push gateway."""
-    log.info("gateway_delivery_callback", payload=payload)
+async def delivery_callback(payload: dict, db: AsyncSession = Depends(get_db)):
+    """Receive per-device delivery confirmation callbacks and update delivery status."""
+    event_id = payload.get("event_id")
+    device_token = payload.get("device_token") or payload.get("token")
+    cb_status = payload.get("status", "delivered")
+
+    if event_id and device_token:
+        new_status = "delivered" if cb_status in ("delivered", "ok", 200, 202) else str(cb_status)
+        values: dict = {"status": new_status}
+        if new_status == "delivered":
+            values["delivered_at"] = datetime.now(timezone.utc)
+        await db.execute(
+            update(Delivery)
+            .where(
+                Delivery.event_id == event_id,
+                Delivery.device_token == device_token,
+                Delivery.status != "expired",
+            )
+            .values(**values)
+        )
+        await db.commit()
+
+    log.info("gateway_delivery_callback", event_id=event_id, device_token=device_token, status=cb_status)
     return {"status": "received"}
 
 

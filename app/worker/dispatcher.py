@@ -1,6 +1,7 @@
 import asyncio
 import random
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 
 from redis.asyncio import Redis
 from sqlalchemy import select, update
@@ -19,6 +20,7 @@ async def _deliver_to_device(
     gateway: GatewayClient,
     event: NotificationEvent,
     delivery: Delivery,
+    platform: str,
 ) -> None:
     """Deliver a single event to a single device with retries and 410 handling."""
     for attempt in range(delivery.attempts + 1, settings.max_retries + 1):
@@ -28,6 +30,7 @@ async def _deliver_to_device(
             title=event.title,
             body=event.body,
             priority=event.priority,
+            platform=platform,
         )
 
         async with async_session_factory() as session:
@@ -104,9 +107,36 @@ async def _deliver_to_device(
     log.error("delivery_failed", event_id=event.event_id, token=delivery.device_token)
 
 
-async def _drain_user_events(gateway: GatewayClient, user_id: str) -> None:
+_RELEASE_LOCK_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+"""
+
+_RENEW_LOCK_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("expire", KEYS[1], ARGV[2])
+else
+    return 0
+end
+"""
+
+
+async def _drain_user_events(
+    redis: Redis,
+    gateway: GatewayClient,
+    user_id: str,
+    lock_key: str,
+    lock_token: str,
+) -> None:
     """Deliver all pending/in-flight events for a single user in strict ID order."""
+    dirty_key = f"notifications:dirty:user:{user_id}"
     while True:
+        # Renew lock lease so long drains never lose mutual exclusion
+        await redis.eval(_RENEW_LOCK_LUA, 1, lock_key, lock_token, 30)
+
         async with async_session_factory() as session:
             ev_stmt = (
                 select(NotificationEvent)
@@ -120,44 +150,51 @@ async def _drain_user_events(gateway: GatewayClient, user_id: str) -> None:
             )
             event = (await session.execute(ev_stmt)).scalar_one_or_none()
             if not event:
+                if await redis.getdel(dirty_key):
+                    continue
                 return
 
             del_res = await session.execute(
-                select(Delivery).where(
+                select(Delivery, Device.platform)
+                .join(Device, Device.token == Delivery.device_token)
+                .where(
                     Delivery.event_id == event.event_id,
                     Delivery.status.in_(["pending", "in_flight"]),
                 )
             )
-            deliveries = del_res.scalars().all()
+            delivery_rows = del_res.all()
 
-        if deliveries:
-            await asyncio.gather(*[_deliver_to_device(gateway, event, d) for d in deliveries])
+        if delivery_rows:
+            await asyncio.gather(
+                *[_deliver_to_device(gateway, event, d, platform) for d, platform in delivery_rows]
+            )
 
 
 async def process_event(redis: Redis, gateway: GatewayClient, event_id: str) -> None:
     """Acquire per-user lock and drain all pending events for that user in order."""
     async with async_session_factory() as session:
         ev_res = await session.execute(
-            select(NotificationEvent.recipient_user_id, NotificationEvent.priority).where(
+            select(NotificationEvent.recipient_user_id).where(
                 NotificationEvent.event_id == event_id
             )
         )
-        row = ev_res.first()
-        if not row:
+        user_id = ev_res.scalar_one_or_none()
+        if not user_id:
             return
-        user_id, priority = row
 
     lock_key = f"notifications:lock:user:{user_id}"
-    if not await redis.set(lock_key, event_id, nx=True, ex=30):
-        # Another worker is already draining this user's queue in order
+    lock_token = str(uuid.uuid4())
+    if not await redis.set(lock_key, lock_token, nx=True, ex=30):
+        # Signal the active lock-holder to re-check before releasing
+        await redis.set(f"notifications:dirty:user:{user_id}", "1", ex=60)
         return
 
     try:
-        await _drain_user_events(gateway, user_id)
+        await _drain_user_events(redis, gateway, user_id, lock_key, lock_token)
     finally:
-        await redis.delete(lock_key)
+        await redis.eval(_RELEASE_LOCK_LUA, 1, lock_key, lock_token)
 
-    # Double-check after releasing lock in case a new event committed right before delete
+    # Double-check after releasing lock in case a new event committed right before release
     async with async_session_factory() as session:
         leftover = (
             await session.execute(
@@ -175,6 +212,34 @@ async def process_event(redis: Redis, gateway: GatewayClient, event_id: str) -> 
         ev_id, ev_prio = leftover
         queue_key = HIGH_PRIORITY_QUEUE if ev_prio == "high" else NORMAL_PRIORITY_QUEUE
         await redis.rpush(queue_key, ev_id)
+
+
+async def run_outbox_poller(redis: Redis, stop_event: asyncio.Event) -> None:
+    """Durable DB outbox fallback: re-enqueues pending events if Redis RPUSH failed."""
+    while not stop_event.is_set():
+        try:
+            await asyncio.sleep(2.0)
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=2)
+            async with async_session_factory() as session:
+                rows = (
+                    await session.execute(
+                        select(NotificationEvent.event_id, NotificationEvent.priority)
+                        .join(Delivery, Delivery.event_id == NotificationEvent.event_id)
+                        .where(
+                            Delivery.status == "pending",
+                            NotificationEvent.received_at < cutoff,
+                        )
+                        .distinct()
+                        .limit(100)
+                    )
+                ).all()
+            for ev_id, ev_prio in rows:
+                queue_key = HIGH_PRIORITY_QUEUE if ev_prio == "high" else NORMAL_PRIORITY_QUEUE
+                await redis.rpush(queue_key, ev_id)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            log.error("outbox_poller_error", error=str(exc))
 
 
 async def _run_bounded(

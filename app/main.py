@@ -8,7 +8,7 @@ from app.api.routes import router
 from app.config import settings
 from app.db import Base, engine
 from app.observability import configure_logging, get_logger
-from app.worker.dispatcher import run_worker
+from app.worker.dispatcher import run_outbox_poller, run_worker
 from app.worker.gateway_client import GatewayClient
 from app.worker.recovery import recover_pending_events
 
@@ -30,6 +30,7 @@ async def lifespan(app: FastAPI):
     await recover_pending_events(redis)
 
     worker_task = asyncio.create_task(run_worker(redis, gateway, stop_event))
+    outbox_task = asyncio.create_task(run_outbox_poller(redis, stop_event))
     log.info("service_started", port=settings.service_port, workers=settings.worker_concurrency)
 
     try:
@@ -37,7 +38,8 @@ async def lifespan(app: FastAPI):
     finally:
         stop_event.set()
         worker_task.cancel()
-        await asyncio.gather(worker_task, return_exceptions=True)
+        outbox_task.cancel()
+        await asyncio.gather(worker_task, outbox_task, return_exceptions=True)
         await gateway.close()
         await redis.aclose()
         await engine.dispose()
