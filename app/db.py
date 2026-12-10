@@ -7,8 +7,8 @@ from app.config import settings
 
 engine = create_async_engine(
     settings.database_url,
-    pool_size=20,
-    max_overflow=10,
+    pool_size=30,
+    max_overflow=50,
     echo=False,
 )
 
