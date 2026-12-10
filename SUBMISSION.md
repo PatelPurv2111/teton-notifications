@@ -21,7 +21,7 @@ FastAPI handles async HTTP ingestion under bursts; PostgreSQL provides durable s
 
 ```bash
 cp .env.example .env
-make up
+make up          # Starts Postgres on host port 5433 + Redis on 6379
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 make run
